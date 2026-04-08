@@ -14,23 +14,48 @@ Movement rules:
 Asking rules:
   - The active player targets ONE specific person per turn.
   - That person shows one card or passes. Nobody else is involved directly.
-  - The third player only learns that an exchange happened (notation group).
+  - Third players learn only that an exchange happened (notation group).
 
-Controls at each turn-break:
+Controls (interactive mode):
   Enter       — next turn
   1–6         — view that player's full deduction grid
   i1–i6       — view that player's inference board (reasoning chain)
   s1–s6       — view that player's scoresheet (compact notepad view)
+  m / r       — show / re-show map
   a           — auto-run (no more pauses until someone wins)
+  stats       — running win/turn stats so far
   q           — quit
 """
 
+import io
+import math
 import random
+import re
+import sys
 import time
+
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub('', s)
+
+class _TeeStream:
+    """Writes to both real stdout and a plain-text StringIO buffer."""
+    def __init__(self, real, buf: io.StringIO):
+        self._real = real
+        self._buf  = buf
+    def write(self, s: str):
+        self._real.write(s)
+        self._buf.write(_strip_ansi(s))
+    def flush(self):
+        self._real.flush()
+    def isatty(self):
+        return getattr(self._real, 'isatty', lambda: False)()
 from clue_player import (
     CluePlayer, SUSPECTS, WEAPONS, ROOMS, ALL_CARDS,
     HAS, HASNT, UNK, clr, clear, pct_bar, G, R, C, B, D, X,
 )
+from clue_player_v2 import CluePlayerV2
 from cluedo_map import (
     show_map_highlighted,
     get_room_display_tile,
@@ -136,10 +161,11 @@ def deal(n_players: int):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# BUILD PLAYER
+# BUILD PLAYER — model-aware
 # ─────────────────────────────────────────────────────────────────────────────
-def build_player(name: str, hand: list, hand_sizes: dict) -> CluePlayer:
-    p = CluePlayer()
+def build_player(name: str, hand: list, hand_sizes: dict,
+                 model_version: str = "1.0") -> CluePlayer:
+    p = CluePlayerV2() if model_version == "2.0" else CluePlayer()
     p.my_name    = name
     p.players    = NAMES[:]
     p.hand       = hand[:]
@@ -189,16 +215,45 @@ def new_entries(player: CluePlayer, before: int):
     return player.trail.all_entries()[before:]
 
 
+def _bfs_corridor_distance(start_tile: tuple, target_room: str) -> int:
+    """
+    Return minimum corridor steps from start_tile to nearest door of target_room.
+    Returns 0 if already at a door, 9999 if unreachable.
+    """
+    if target_room not in MAP_ROOMS:
+        return 9999
+    doors = {d.tile for d in MAP_ROOMS[target_room].doors}
+    if start_tile in doors:
+        return 0
+    from collections import deque
+    visited = {start_tile}
+    queue: deque = deque([(start_tile, 0)])
+    while queue:
+        tile, dist = queue.popleft()
+        if tile in doors:
+            return dist
+        col, row = tile
+        for dc, dr in [(0, 1), (0, -1), (1, 0), (-1, 0)]:
+            nb = (col + dc, row + dr)
+            if not is_void(nb) and get_room_at(nb) is None and nb not in visited:
+                visited.add(nb)
+                queue.append((nb, dist + 1))
+    return 9999
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # MOVEMENT DECISION
 # ─────────────────────────────────────────────────────────────────────────────
-def pick_move(player: CluePlayer, mover: Mover, roll: int) -> tuple:
+def pick_move(player: CluePlayer, mover: Mover, roll: int, conf=None) -> tuple:
     """
     Decide where to move given the dice roll.
-    Returns (target_room | None, entered_new_room: bool, reachable_list).
+    Returns (target_room | None, entered_new_room: bool, reachable_list,
+             corridor_target_room | None, corridor_new_pos | None, est_turns | None).
     Updates mover.room / mover.pos and player.current_room.
+    conf may be pre-computed and passed in to avoid a redundant _confidence() call.
     """
-    conf      = player._confidence()
+    if conf is None:
+        conf = player._confidence()
     sol       = player.solution
     reachable = mover.get_reachable(roll)
     r_set     = {r for r, _ in reachable}
@@ -213,35 +268,43 @@ def pick_move(player: CluePlayer, mover: Mover, roll: int) -> tuple:
         room = sol["room"]
         mover.move_to(room)
         player.current_room = room
-        return room, True, reachable
+        return room, True, reachable, None, None, None
 
-    # Priority 2: best unknown room that's reachable
+    # Priority 2: best unknown room that's reachable — also consider staying in current room
     unk_reachable = [(r, d) for r, d in reachable if r in unknown]
+    if mover.room and mover.room in unknown and not any(r == mover.room for r, _ in unk_reachable):
+        unk_reachable.append((mover.room, 0))   # staying counts as reachable at distance 0
     if unk_reachable:
         best = max(unk_reachable, key=lambda x: conf.get(x[0], 0))[0]
+        if best == mover.room:
+            player.current_room = mover.room
+            return mover.room, False, reachable, None, None, None
         mover.move_to(best)
         player.current_room = best
-        return best, True, reachable
+        return best, True, reachable, None, None, None
 
     # Priority 3: any reachable room (might still learn about suspects/weapons)
     if reachable:
         closest = reachable[0][0]
         mover.move_to(closest)
         player.current_room = closest
-        return closest, True, reachable
+        return closest, True, reachable, None, None, None
 
     # No room reachable this roll
     if mover.room:
         # Stay in current room — can still suggest here
         player.current_room = mover.room
-        return mover.room, False, reachable
+        return mover.room, False, reachable, None, None, None
 
     # In corridor, advance toward best target
     target = (max(unknown, key=lambda r: conf.get(r, 0))
               if unknown else random.choice(ROOMS))
     mover.advance(target, roll)
     player.current_room = None
-    return None, False, reachable
+    new_pos = mover.pos
+    rem_dist = _bfs_corridor_distance(new_pos, target)
+    est_turns = math.ceil(rem_dist / 7) if rem_dist < 9999 else 0
+    return None, False, reachable, target, new_pos, est_turns
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -470,32 +533,56 @@ def _mover_display_tile(mover):
 
 
 def show_map():
-    """Display the board using cluedo_map with the active player highlighted."""
-    mover = movers_ref.get(active_player_name)
-
+    """
+    Display the board using cluedo_map.
+    4F — all players shown simultaneously.
+    Active player: blue highlight. Active player's target room: green highlight.
+    """
     blue_tiles:    set = set()
     green_tiles:   set = set()
     char_positions: dict = {}
 
-    if mover:
-        tile = _mover_display_tile(mover)
-        if mover.room:
-            blue_tiles = get_room_all_tiles(mover.room)
-        elif tile:
-            blue_tiles = {tile}
+    # All players
+    for name, mover in movers_ref.items():
+        tile     = _mover_display_tile(mover)
         map_name = _CHAR_NAME_TO_MAP.get(mover.character)
         if map_name and tile:
             char_positions[map_name] = tile
 
+    # Active player blue highlight
+    active_mover = movers_ref.get(active_player_name)
+    if active_mover:
+        if active_mover.room:
+            blue_tiles = get_room_all_tiles(active_mover.room)
+        else:
+            t = _mover_display_tile(active_mover)
+            if t:
+                blue_tiles = {t}
+
+    # Target room green highlight
     if active_target_room:
         green_tiles = get_room_all_tiles(active_target_room)
 
     show_map_highlighted(char_positions, blue_tiles, green_tiles)
-    if mover:
-        loc = mover.room or "corridor"
-        print(clr(f"  Active player: {active_player_name}  ({mover.character})  —  {loc}", B))
+
+    if active_player_name:
+        loc = (active_mover.room or "corridor") if active_mover else "?"
+        model_tag = ""
+        # Show model version in map header if available
+        for i, n in enumerate(NAMES):
+            if n == active_player_name and i < len(_player_models):
+                mv = _player_models[i]
+                model_tag = clr(f" [{mv}]", D)
+                break
+        print(clr(f"  Active: {active_player_name}{model_tag}  —  {loc}", B))
     if active_target_room:
-        print(clr(f"  → Target:      {active_target_room}", G, B))
+        print(clr(f"  → Target: {active_target_room}", G, B))
+
+    # Show all players location summary
+    print()
+    for name, mover in movers_ref.items():
+        marker = clr("  ▶ ", G, B) if name == active_player_name else "    "
+        print(clr(f"{marker}{name:<10} {mover.location_str()}", D))
     print()
     input(clr("  Enter=back  > ", D))
 
@@ -505,7 +592,7 @@ def show_map():
 # ─────────────────────────────────────────────────────────────────────────────
 def handle_view(raw: str, players: list) -> bool:
     n = len(players)
-    if raw == "m":
+    if raw in ("m", "r"):
         show_map()
         return True
     if len(raw) == 1 and raw.isdigit() and 1 <= int(raw) <= n:
@@ -521,321 +608,25 @@ def handle_view(raw: str, players: list) -> bool:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# SETUP PROMPT
+# STANDINGS
 # ─────────────────────────────────────────────────────────────────────────────
-def prompt_setup() -> int:
-    clear()
-    print(clr("╔═══════════════════════════════════════════════════╗", C, B))
-    print(clr("║        CLUE SIMULATOR — AI PLAYERS                ║", C, B))
-    print(clr("╚═══════════════════════════════════════════════════╝", C, B))
-    print()
-    while True:
-        raw = input(clr("  How many players? (2–6): ", B)).strip()
-        if raw.isdigit() and 2 <= int(raw) <= 6:
-            return int(raw)
-        print(clr("  Enter a number between 2 and 6.", R))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# MAIN SIM
-# ─────────────────────────────────────────────────────────────────────────────
-def run():
-    global NAMES
-
-    n_players = prompt_setup()
-    NAMES = ALL_NAMES[:n_players]
-
-    # Assign one Clue character (game piece) to each player
-    characters = random.sample(SUSPECTS, n_players)
-    char_map   = {NAMES[i]: characters[i] for i in range(n_players)}
-
-    clear()
-    print(clr("╔═══════════════════════════════════════════════════╗", C, B))
-    print(clr(f"║   CLUE SIMULATOR — {n_players} AI PLAYERS{' '*(28-len(str(n_players)))}║", C, B))
-    print(clr("╚═══════════════════════════════════════════════════╝", C, B))
-    print()
-
-    envelope, hands = deal(n_players)
-    hand_sizes = {NAMES[i]: len(hands[i]) for i in range(n_players)}
-
-    print(clr("  ── THE DEAL ──────────────────────────────────────────", C, B))
-    print()
-    print(clr(f"  ENVELOPE (secret):  {envelope['suspect']}  /  {envelope['weapon']}  /  {envelope['room']}", R, B))
-    print()
-    for i in range(n_players):
-        char   = char_map[NAMES[i]]
-        starts = CHARACTER_STARTS[char]
-        print(f"  {clr(NAMES[i], B)} plays {clr(char, C)} "
-              f"(starts at {starts})  "
-              f"({len(hands[i])} cards): {', '.join(hands[i])}")
-    print()
-    print(clr("  MOVEMENT: players roll 2d6 each turn and can only enter reachable rooms.", D))
-    print(clr("  Secret passages (Study↔Kitchen, Lounge↔Conservatory) are always free.", D))
-    print(clr("  Suggestions can only be made from inside a room.", D))
-    print()
-    print(clr(f"  Controls: Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit", D))
-    print()
-    input(clr("  Press Enter to begin...", D))
-
-    players = [build_player(NAMES[i], hands[i], hand_sizes) for i in range(n_players)]
-    movers  = {NAMES[i]: Mover(NAMES[i], char_map[NAMES[i]]) for i in range(n_players)}
-
-    autorun  = False
-    turn_num = 0
-    winner   = None
-
-    while turn_num < 80 and not winner:
-        for pi in range(n_players):
-            player = players[pi]
-            name   = NAMES[pi]
-            mover  = movers[name]
-
-            # ── Accusation check ──────────────────────────────────────────────
-            gs, gw, gr, ov = best_guess(player)
-            if ov >= 0.99:
-                clear()
-                print(clr(f"═══ {name.upper()} IS READY TO ACCUSE ══════════════════════════════", G, B))
-                print()
-                print(f"  {clr(name, B)} ({clr(mover.character, C)}) accuses:")
-                print(f"    {clr(gs, B)} / {clr(gw, B)} / {clr(gr, B)}")
-                print()
-                correct = (gs == envelope["suspect"] and
-                           gw == envelope["weapon"]  and
-                           gr == envelope["room"])
-                if correct:
-                    print(clr(f"  ✓  CORRECT!  {name} wins!", G, B))
-                else:
-                    print(clr(f"  ✗  WRONG! Actual: {envelope['suspect']} / {envelope['weapon']} / {envelope['room']}", R, B))
-                print()
-                print(clr(f"  Game over after {turn_num} full round(s).", D))
-                winner = name
-
-                print()
-                raw = input(clr("  View boards? (1–n / i1–in / s1–sn / m=map or Enter to skip) >", D)).strip().lower()
-                while handle_view(raw, players) or (raw and (raw == "m" or raw.isdigit() or raw[0] in ("i","s"))):
-                    raw = input(clr("  View another? (or Enter to exit) > ", D)).strip().lower()
-                break
-
-            # ── Roll dice ─────────────────────────────────────────────────────
-            d1, d2, roll = roll_dice()
-
-            # ── Decide movement ───────────────────────────────────────────────
-            was_at       = mover.location_str()
-            target_room, entered_new, reachable = pick_move(player, mover, roll)
-
-            # ── Display turn header ───────────────────────────────────────────
-            clear()
-            print(clr(f"═══ ROUND {turn_num+1}  —  {name.upper()} ({mover.character}) ══════════════════════", C, B))
-            print()
-
-            # Dice + movement block
-            print(clr(f"  📍 Was: {was_at}", D))
-            die_str = clr(f"  🎲 Rolls: {d1} + {d2} = {clr(str(roll), B, C)}", B)
-            print(die_str)
-
-            # Show reachable rooms
-            if reachable:
-                r_list = "  ".join(f"{r}({d})" for r, d in reachable[:5])
-                print(clr(f"  Reachable: {r_list}", D))
-                if len(reachable) > 5:
-                    print(clr(f"             ...+{len(reachable)-5} more", D))
-            else:
-                print(clr(f"  No rooms reachable with roll of {roll}", R))
-
-            if target_room and entered_new:
-                print(clr(f"  → Moves to: {clr(target_room, G, B)}", G))
-            elif target_room and not entered_new:
-                print(clr(f"  → Stays in: {clr(target_room, C)}", C) +
-                      clr("  (can't reach elsewhere)", D))
-            else:
-                print(clr(f"  → Advances in corridor toward target", D) +
-                      clr(f"  (now at {mover.pos})", D))
-                print(clr("  No suggestion this turn (not in a room).", R))
-                # Log trail turn, skip to next player
-                player.trail.next_turn()
-                print()
-                # Show standings briefly
-                _print_standings(players, envelope)
-                if not autorun:
-                    hint = f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit  > "
-                    while True:
-                        raw = input(clr(hint, D)).strip().lower()
-                        if handle_view(raw, players):
-                            continue
-                        if raw == "a":
-                            autorun = True
-                        elif raw == "q":
-                            print(clr("\nSimulation ended.\n", D))
-                            return
-                        break
-                else:
-                    time.sleep(0.3)
-                continue
-
-            # ── Build suggestion (room is fixed = current room) ───────────────
-            print()
-            conf = player._confidence()
-            suspect, ps = player._best_in("suspect", SUSPECTS, conf)
-            weapon,  pw = player._best_in("weapon",  WEAPONS,  conf)
-            room         = target_room
-            pr           = conf.get(room, 0.5)
-
-            if not suspect or not weapon:
-                player.trail.next_turn()
-                continue
-
-            # ── Pick who to ask ───────────────────────────────────────────────
-            ask_target = player._best_target(suspect, weapon, room)
-            if not ask_target:
-                player.trail.next_turn()
-                continue
-            ti   = NAMES.index(ask_target)
-            resp = players[ti]
-
-            print(clr(f"  {name}'s current beliefs:", B))
-            print(f"    Suspect: {clr(suspect, B)}  {pct_bar(ps, 8)} {ps*100:.0f}%")
-            print(f"    Weapon:  {clr(weapon,  B)}  {pct_bar(pw, 8)} {pw*100:.0f}%")
-            print(f"    Room:    {clr(room,    B)}  {pct_bar(pr, 8)} {pr*100:.0f}%")
-            held = [c for c in [suspect, weapon] if c in player.hand]
-            if held:
-                print(clr(f"    ({name} holds {', '.join(held)} — knows it's not in the envelope)", D))
-            print()
-            print(clr(f"  Suggestion: {suspect} / {weapon} / {room}", B, C))
-            print(clr(f"  Asking:     {ask_target}  ({clr(movers[ask_target].character, C)})", B))
-            print()
-
-            # ── The targeted person responds ──────────────────────────────────
-            can_show = [c for c in [suspect, weapon, room] if c in resp.hand]
-
-            if can_show:
-                already_known = [c for c in can_show if player.grid[c][ask_target] == HAS]
-                shown = already_known[0] if already_known else can_show[0]
-
-                print(f"  {clr(ask_target, B)}: shows a card")
-                print(clr(f"  → {name} sees: {clr(shown, G, B)}", G))
-
-                t_before = len(player.trail.all_entries())
-                player._set_with_trail(shown, ask_target, HAS,
-                    f"{ask_target} showed it when asked {suspect}/{weapon}/{room}")
-                player._infer()
-                new_for_suggester = new_entries(player, t_before)
-
-                # All other players get only a notation group
-                for k in range(n_players):
-                    if k == pi or k == ti:
-                        continue
-                    third = players[k]
-                    group = frozenset([suspect, weapon, room])
-                    for card in [suspect, weapon, room]:
-                        if third.grid[card][ask_target] != HASNT:
-                            third.notes[card][ask_target].append(group)
-                    t3_before = len(third.trail.all_entries())
-                    third._infer()
-                    new_for_third = new_entries(third, t3_before)
-                    if new_for_third:
-                        print(clr(f"    {NAMES[k]} deduces from the notation:", D))
-                        for e in new_for_third[:3]:
-                            sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
-                            print(clr(f"      {sym} {e['player']:10} {e['card']}  ← {e['reason']}", D))
-
-                if new_for_suggester:
-                    print(clr(f"    {name} deduces:", D))
-                    for e in new_for_suggester[:4]:
-                        sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
-                        print(clr(f"      {sym} {e['player']:10} {e['card']}  ← {e['reason']}", D))
-
-                for c in [suspect, weapon, room]:
-                    player.ask_counts[ask_target][c] += 1
-
-                showed_by = ask_target
-                print()
-
-            else:
-                print(f"  {clr(ask_target, B)}: {clr('no — passes', D)}")
-
-                for k, other in enumerate(players):
-                    if k == ti:
-                        continue
-                    o_before = len(other.trail.all_entries())
-                    for card in [suspect, weapon, room]:
-                        other._set_with_trail(card, ask_target, HASNT,
-                            f"{ask_target} passed when {name} asked {suspect}/{weapon}/{room}")
-                    other._infer()
-                    new_o  = new_entries(other, o_before)
-                    chain  = [e for e in new_o if f"{ask_target} passed" not in e["reason"]]
-                    if chain:
-                        print(clr(f"    {NAMES[k]} deduces:", D))
-                        for e in chain[:3]:
-                            sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
-                            print(clr(f"      {sym} {e['player']:10} {e['card']}  ← {e['reason']}", D))
-
-                for c in [suspect, weapon, room]:
-                    player.ask_counts[ask_target][c] += 1
-
-                showed_by = None
-
-                for card, cat in [(suspect, "suspect"), (weapon, "weapon"), (room, "room")]:
-                    if card not in player.hand and player.solution[cat] is None:
-                        if all(player.grid[card][n] == HASNT for n in NAMES):
-                            player.solution[cat] = card
-                            print(clr(f"  → {name} concludes {card} is in the envelope!", G, B))
-                player._infer()
-
-            player.log.append({
-                "turn": turn_num, "suggester": name,
-                "suspect": suspect, "weapon": weapon, "room": room,
-                "asked": ask_target, "showed": showed_by is not None,
-            })
-            player.trail.next_turn()
-
-            # ── Standings ─────────────────────────────────────────────────────
-            print()
-            _print_standings(players, envelope)
-
-            # ── Controls ──────────────────────────────────────────────────────
-            if not autorun:
-                hint = f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit  > "
-                while True:
-                    raw = input(clr(hint, D)).strip().lower()
-                    if handle_view(raw, players):
-                        continue
-                    if raw == "a":
-                        autorun = True
-                    elif raw == "q":
-                        print(clr("\nSimulation ended.\n", D))
-                        return
-                    break
-            else:
-                time.sleep(0.3)
-
-            if winner:
-                break
-
-        if not winner:
-            turn_num += 1
-
-    if not winner:
-        print(clr(f"\n  No winner in 80 rounds.", R))
-        print(clr(f"  Actual: {envelope['suspect']} / {envelope['weapon']} / {envelope['room']}", C))
-    print()
-    input(clr("  Press Enter to exit...", D))
-
-
 def _print_standings(players: list, envelope: dict):
     """Print current standings table."""
     print(clr("  ── CURRENT STANDINGS ──────────────────────────────────", C))
-    print(clr(f"  {'Player':<12} {'Character':<16} {'Location':<18} {'Guess':<50} Conf", D))
-    print(clr("  " + "─" * 110, D))
+    print(clr(f"  {'Player':<12} {'Model':<8} {'Character':<16} {'Location':<18} {'Guess':<50} Conf", D))
+    print(clr("  " + "─" * 120, D))
     for k, p in enumerate(players):
         gs, gw, gr, ov = best_guess(p)
         bar  = pct_bar(ov, 6)
-        flag = clr("  ← READY", G, B) if ov >= 0.99 else ""
+        flag = clr("  ← READY", G, B) if ov >= 0.95 else ""
         cs   = clr("✓", G) if gs == envelope["suspect"] else clr("✗", R)
         cw   = clr("✓", G) if gw == envelope["weapon"]  else clr("✗", R)
         cr   = clr("✓", G) if gr == envelope["room"]    else clr("✗", R)
         char = movers_ref.get(NAMES[k])
         loc  = char.short_loc() if char else "?"
+        mv   = _player_models[k] if k < len(_player_models) else "?"
         print(f"  {clr(NAMES[k], B):<14} "
+              f"{mv:<10} "
               f"{(char.character if char else '?'):<18} "
               f"{loc:<20} "
               f"{cs}{(gs or '?'):<18} "
@@ -847,55 +638,222 @@ def _print_standings(players: list, envelope: dict):
     print()
 
 
-# Module-level ref to movers so _print_standings can use it (set in run())
-movers_ref: dict = {}
+# ─────────────────────────────────────────────────────────────────────────────
+# MODULE-LEVEL STATE (set in run())
+# ─────────────────────────────────────────────────────────────────────────────
+movers_ref:     dict = {}
+_player_models: list = []   # parallel list to NAMES, holds model version string
 
 
-def run():
-    global NAMES, movers_ref, active_player_name, active_target_room
+# ─────────────────────────────────────────────────────────────────────────────
+# BATCH STATS TABLE
+# ─────────────────────────────────────────────────────────────────────────────
+def _print_batch_stats(n_players: int, models: dict, n_games: int,
+                       results: list):
+    """
+    4C — Print end-of-batch stats table.
+    results: list of (winner_name | None, turn_count, correct: bool)
+    Turn order is randomised each game, so Win% reflects strategy not seat position.
+    """
+    wins        = {n: 0 for n in NAMES}
+    wrong_acc   = {n: 0 for n in NAMES}   # won but accused incorrectly
+    win_turns: dict = {n: [] for n in NAMES}
+    correct_count = 0
+    no_winner = 0
+    total_turns = 0
 
-    n_players = prompt_setup()
-    NAMES = ALL_NAMES[:n_players]
+    for winner, turns, correct in results:
+        total_turns += turns
+        if correct:
+            correct_count += 1
+        if winner:
+            wins[winner] += 1
+            win_turns[winner].append(turns)
+            if not correct:
+                wrong_acc[winner] += 1
+        else:
+            no_winner += 1
+
+    wrong_total = sum(wrong_acc.values())
+    w = 72
+    print()
+    print(clr("═" * w, C, B))
+    label = f"  SIMULATION RESULTS — {n_games} game{'s' if n_games > 1 else ''}  (turn order shuffled per game)"
+    print(clr(label, C, B))
+    print(clr("═" * w, C, B))
+    header = (f"  {'Player':<10} {'Model':<8} {'Wins':<7} {'Win%':<7}"
+              f" {'Wrong acc':>10} {'Avg turns':>12}")
+    print(clr(header, B))
+    print(clr("  " + "─" * (w - 2), D))
+    for name in NAMES:
+        mv    = models.get(name, "?")
+        w_n   = wins[name]
+        pct   = f"{w_n/n_games*100:.0f}%"
+        wa    = wrong_acc[name]
+        wa_str = clr(f"{wa}", R) if wa else "0"
+        avg   = f"{sum(win_turns[name])/len(win_turns[name]):.1f} turns" if win_turns[name] else "—"
+        print(f"  {name:<10} {mv:<8} {w_n:<7} {pct:<7} {wa_str:>10} {avg:>12}")
+    print(clr("  " + "─" * (w - 2), D))
+    nw_pct = f"{no_winner/n_games*100:.0f}%"
+    print(f"  {'No winner':<10} {'':8} {no_winner:<7} {nw_pct:<7} {'':>10} {'(capped 80 rounds)':>12}")
+    print()
+    corr_pct   = f"{correct_count/n_games*100:.0f}%" if n_games else "—"
+    mean_turns = f"{total_turns/n_games:.1f}" if n_games else "—"
+    print(clr(f"  Total correct accusations: {corr_pct}", G if correct_count == n_games else B))
+    if wrong_total:
+        print(clr(f"  Wrong accusations: {wrong_total}  ({wrong_total/n_games*100:.1f}% of games)", R))
+    print(clr(f"  Mean game length: {mean_turns} turns", D))
+    print(clr("═" * w, C, B))
+    print()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# RUNNING STATS (mid-simulation)
+# ─────────────────────────────────────────────────────────────────────────────
+def _print_running_stats(results: list):
+    n = len(results)
+    if not n:
+        print(clr("  No games completed yet.", D))
+        return
+    wins = {}
+    for winner, turns, correct in results:
+        if winner:
+            wins[winner] = wins.get(winner, 0) + 1
+    total_turns = sum(t for _, t, _ in results)
+    correct = sum(1 for _, _, c in results if c)
+    print(clr(f"  ── Running stats ({n} games so far) ──────────────────────────", C))
+    for name in NAMES:
+        w = wins.get(name, 0)
+        print(f"    {name:<12} {w} wins  ({w/n*100:.0f}%)")
+    print(clr(f"  Mean turns: {total_turns/n:.1f}   Correct: {correct/n*100:.0f}%", D))
+    print()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# INNER GAME LOOP
+# ─────────────────────────────────────────────────────────────────────────────
+def _run_one_game(n_players: int, models: dict,
+                  interactive: bool,
+                  envelope_override=None,
+                  running_results: list | None = None) -> tuple:
+    """
+    Run one complete game.
+    Returns (winner_name | None, turn_count, correct: bool).
+    interactive=True: displays turns + map + pauses; =False: silent.
+
+    Turn order is shuffled each game to eliminate positional bias.
+    The original NAMES order is always restored on exit.
+    """
+    global NAMES, movers_ref, active_player_name, active_target_room, _player_models
+
+    # Shuffle turn order each game — removes positional-win bias.
+    # Wrapped in try/finally so the original order is always restored.
+    orig_names = NAMES[:]
+    shuffled   = NAMES[:]
+    random.shuffle(shuffled)
+    NAMES = shuffled
+
+    try:
+        return _run_one_game_inner(
+            n_players, models, interactive,
+            envelope_override, running_results,
+        )
+    finally:
+        NAMES = orig_names
+
+
+def _dump_game_log(buf: io.StringIO | None) -> None:
+    """Print the full plain-text game log as a pasteable blob."""
+    sep = "─" * 70
+    print(f"\n{sep}")
+    print("GAME LOG DUMP — copy everything below this line")
+    print(sep)
+    print(buf.getvalue() if buf else "(no log captured)")
+    print(sep + "\n")
+
+
+def _run_one_game_inner(n_players: int, models: dict,
+                        interactive: bool,
+                        envelope_override=None,
+                        running_results: list | None = None) -> tuple:
+    """Inner game loop — called by _run_one_game after turn-order shuffle."""
+    global movers_ref, active_player_name, active_target_room, _player_models
+
+    _log_buf     = io.StringIO()
+    _orig_stdout = sys.stdout
+    if interactive:
+        sys.stdout = _TeeStream(_orig_stdout, _log_buf)
+
+    try:
+      return _run_one_game_body(
+          n_players, models, interactive, envelope_override,
+          running_results, _log_buf,
+      )
+    finally:
+        sys.stdout = _orig_stdout
+
+
+def _run_one_game_body(n_players: int, models: dict,
+                       interactive: bool,
+                       envelope_override=None,
+                       running_results: list | None = None,
+                       _log_buf: io.StringIO | None = None) -> tuple:
+    """Actual game body — called by _run_one_game_inner after tee setup."""
+    global movers_ref, active_player_name, active_target_room, _player_models
 
     characters = random.sample(SUSPECTS, n_players)
     char_map   = {NAMES[i]: characters[i] for i in range(n_players)}
 
-    clear()
-    print(clr("╔═══════════════════════════════════════════════════╗", C, B))
-    print(clr(f"║   CLUE SIMULATOR — {n_players} AI PLAYERS{' '*(28-len(str(n_players)))}║", C, B))
-    print(clr("╚═══════════════════════════════════════════════════╝", C, B))
-    print()
+    envelope = envelope_override or {
+        "suspect": random.choice(SUSPECTS),
+        "weapon":  random.choice(WEAPONS),
+        "room":    random.choice(ROOMS),
+    }
 
-    envelope, hands = deal(n_players)
-    hand_sizes = {NAMES[i]: len(hands[i]) for i in range(n_players)}
-
-    print(clr("  ── THE DEAL ──────────────────────────────────────────", C, B))
-    print()
-    print(clr(f"  ENVELOPE (secret):  {envelope['suspect']}  /  {envelope['weapon']}  /  {envelope['room']}", R, B))
-    print()
+    hands     = []
+    remaining = [c for c in ALL_CARDS if c not in envelope.values()]
+    random.shuffle(remaining)
     for i in range(n_players):
-        char     = char_map[NAMES[i]]
-        map_name = _CHAR_NAME_TO_MAP.get(char)
-        starts   = MAP_STARTING_POSITIONS.get(map_name, "?")
-        print(f"  {clr(NAMES[i], B)} plays {clr(char, C)} "
-              f"starts at {starts}  "
-              f"({len(hands[i])} cards): {', '.join(hands[i])}")
-    print()
-    print(clr("  MOVEMENT: players roll 2d6 each turn and can only enter reachable rooms.", D))
-    print(clr("  Secret passages (Study↔Kitchen, Lounge↔Conservatory) are always free.", D))
-    print(clr("  Suggestions can only be made from inside a room.", D))
-    print()
-    print(clr(f"  Controls: Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit", D))
-    print()
-    input(clr("  Press Enter to begin...", D))
+        hands.append([])
+    for i, card in enumerate(remaining):
+        hands[i % n_players].append(card)
 
-    players   = [build_player(NAMES[i], hands[i], hand_sizes) for i in range(n_players)]
-    movers    = {NAMES[i]: Mover(NAMES[i], char_map[NAMES[i]]) for i in range(n_players)}
-    movers_ref = movers
+    hand_sizes = {NAMES[i]: len(hands[i]) for i in range(n_players)}
+    players    = [build_player(NAMES[i], hands[i], hand_sizes,
+                               models.get(NAMES[i], "1.0"))
+                  for i in range(n_players)]
+    movers     = {NAMES[i]: Mover(NAMES[i], char_map[NAMES[i]])
+                  for i in range(n_players)}
+    movers_ref    = movers
+    _player_models = [models.get(n, "1.0") for n in NAMES]
+
+    if interactive:
+        print(clr("  ── THE DEAL ──────────────────────────────────────────", C, B))
+        print()
+        print(clr(f"  ENVELOPE (secret):  {envelope['suspect']}  /  {envelope['weapon']}  /  {envelope['room']}", R, B))
+        print()
+        for i in range(n_players):
+            char     = char_map[NAMES[i]]
+            map_name = _CHAR_NAME_TO_MAP.get(char)
+            starts   = MAP_STARTING_POSITIONS.get(map_name, "?")
+            mv       = models.get(NAMES[i], "1.0")
+            print(f"  {clr(NAMES[i], B)} [{mv}] plays {clr(char, C)} "
+                  f"starts at {starts}  "
+                  f"({len(hands[i])} cards): {', '.join(hands[i])}")
+        print()
+        print(clr("  Movement: players roll 2d6, enter reachable rooms only.", D))
+        print(clr("  Secret passages (Study↔Kitchen, Lounge↔Conservatory) are always free.", D))
+        print()
+        hint_str = (f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  "
+                    f"s{{n}}=scoresheet  m/r=map  a=auto  stats  q=quit")
+        print(clr(hint_str, D))
+        print()
+        input(clr("  Press Enter to begin...", D))
 
     autorun  = False
     turn_num = 0
     winner   = None
+    correct  = False
 
     while turn_num < 80 and not winner:
         for pi in range(n_players):
@@ -903,86 +861,126 @@ def run():
             name   = NAMES[pi]
             mover  = movers[name]
 
-            # ── Accusation check ──────────────────────────────────────────────
+            # ── Accusation check ─────────────────────────────────────────────
             gs, gw, gr, ov = best_guess(player)
-            if ov >= 0.99:
-                clear()
-                print(clr(f"═══ {name.upper()} IS READY TO ACCUSE ══════════════════════════════", G, B))
-                print()
-                print(f"  {clr(name, B)} ({clr(mover.character, C)}) accuses:")
-                print(f"    {clr(gs, B)} / {clr(gw, B)} / {clr(gr, B)}")
-                print()
+            _conf_acc = player._confidence()
+            _ready = all(
+                player.solution[cat] is not None or
+                _conf_acc.get(best, 0.0) >= 1.0
+                for cat, best in [("suspect", gs), ("weapon", gw), ("room", gr)]
+                if best is not None
+            ) and gs and gw and gr
+            if _ready:
                 correct = (gs == envelope["suspect"] and
                            gw == envelope["weapon"]  and
                            gr == envelope["room"])
-                if correct:
-                    print(clr(f"  ✓  CORRECT!  {name} wins!", G, B))
-                else:
-                    print(clr(f"  ✗  WRONG! Actual: {envelope['suspect']} / {envelope['weapon']} / {envelope['room']}", R, B))
-                print()
-                print(clr(f"  Game over after {turn_num} full round(s).", D))
-                winner = name
+                winner  = name
 
-                print()
-                raw = input(clr("  View boards? (1–n / i1–in / s1–sn / m=map or Enter to skip) >", D)).strip().lower()
-                while handle_view(raw, players) or (raw and (raw == "m" or raw.isdigit() or raw[0] in ("i","s"))):
-                    raw = input(clr("  View another? (or Enter to exit) > ", D)).strip().lower()
+                if interactive:
+                    clear()
+                    print(clr(f"═══ {name.upper()} IS READY TO ACCUSE ══════════════════════════════", G, B))
+                    print()
+                    print(f"  {clr(name, B)} ({clr(mover.character, C)}) accuses:")
+                    print(f"    {clr(gs, B)} / {clr(gw, B)} / {clr(gr, B)}")
+                    print()
+                    if correct:
+                        print(clr(f"  ✓  CORRECT!  {name} wins!", G, B))
+                    else:
+                        print(clr(f"  ✗  WRONG!  Actual: {envelope['suspect']} / {envelope['weapon']} / {envelope['room']}", R, B))
+                    print()
+                    print(clr(f"  Game over after {turn_num+1} round(s).", D))
+                    print()
+                    raw = input(clr("  View boards? (1–n / i1–in / s1–sn / m=map  dump=log  or Enter to skip) > ", D)).strip().lower()
+                    while True:
+                        if raw == "dump":
+                            _dump_game_log(_log_buf)
+                        elif not handle_view(raw, players):
+                            if not (raw and (raw in ("m","r") or raw.isdigit() or (len(raw)>1 and raw[0] in ("i","s")))):
+                                break
+                        raw = input(clr("  View another? (1–n / i1–in / s1–sn / m=map  dump=log  or Enter to exit) > ", D)).strip().lower()
                 break
 
-            # ── Roll dice ─────────────────────────────────────────────────────
+            if winner:
+                break
+
+            # ── Roll dice ────────────────────────────────────────────────────
             d1, d2, roll = roll_dice()
 
-            # ── Decide movement ───────────────────────────────────────────────
-            was_at       = mover.location_str()
-            target_room, entered_new, reachable = pick_move(player, mover, roll)
+            # ── Decide movement ──────────────────────────────────────────────
+            was_at = mover.location_str()
+            conf   = player._confidence()
+            target_room, entered_new, reachable, corr_target, corr_pos, est_turns = \
+                pick_move(player, mover, roll, conf=conf)
+
             active_player_name = name
-            active_target_room = target_room or ""
+            active_target_room = target_room or corr_target or ""
 
-            # ── Display turn header ───────────────────────────────────────────
-            clear()
-            print(clr(f"═══ ROUND {turn_num+1}  —  {name.upper()} ({mover.character}) ══════════════════════", C, B))
-            print()
-
-            print(clr(f"  Was at: {was_at}", D))
-            print(clr(f"  Rolls:  {d1} + {d2} = {roll}", B))
-
-            if reachable:
-                r_list = "  ".join(f"{r}({d})" for r, d in reachable[:5])
-                extra  = f"  +{len(reachable)-5} more" if len(reachable) > 5 else ""
-                print(clr(f"  Reachable: {r_list}{extra}", D))
-            else:
-                print(clr(f"  No rooms reachable with roll of {roll}", R))
-
-            if target_room and entered_new:
-                print(clr(f"  → Moves to: {target_room}", G, B))
-            elif target_room and not entered_new:
-                print(clr(f"  → Stays in: {target_room}", C) +
-                      clr("  (can't reach elsewhere this roll)", D))
-            else:
-                print(clr(f"  → Still in corridor at {mover.pos}", D))
-                print(clr("  No suggestion this turn.", R))
-                player.trail.next_turn()
+            if interactive and not autorun:
+                # 4D — mandatory map before turn summary
+                clear()
+                print(clr(f"═══ ROUND {turn_num+1}  —  {name.upper()} ({mover.character}) [{models.get(name,'1.0')}] ══════════════════════", C, B))
                 print()
-                _print_standings(players, envelope)
+                show_map()
+
+            if interactive:
                 if not autorun:
-                    hint = f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit  > "
-                    while True:
-                        raw = input(clr(hint, D)).strip().lower()
-                        if handle_view(raw, players):
-                            continue
-                        if raw == "a":
-                            autorun = True
-                        elif raw == "q":
-                            print(clr("\nSimulation ended.\n", D))
-                            return
-                        break
+                    pass  # map already shown above
                 else:
-                    time.sleep(0.3)
+                    clear()
+                    print(clr(f"═══ ROUND {turn_num+1}  —  {name.upper()} ({mover.character}) [{models.get(name,'1.0')}] ══════════════════════", C, B))
+                    print()
+
+                print(clr(f"  Was at: {was_at}", D))
+                print(clr(f"  Rolls:  {d1} + {d2} = {roll}", B))
+
+                if reachable:
+                    r_list = "  ".join(f"{r}({d})" for r, d in reachable[:5])
+                    extra  = f"  +{len(reachable)-5} more" if len(reachable) > 5 else ""
+                    print(clr(f"  Reachable: {r_list}{extra}", D))
+                else:
+                    print(clr(f"  No rooms reachable with roll of {roll}", R))
+
+                if target_room and entered_new:
+                    print(clr(f"  → Moves to: {target_room}", G, B))
+                elif target_room and not entered_new:
+                    print(clr(f"  → Stays in: {target_room}", C) +
+                          clr("  (can't reach elsewhere this roll)", D))
+                else:
+                    # 4E — corridor move with specific tile
+                    col, row = corr_pos if corr_pos else (0, 0)
+                    est_str  = f"est. {est_turns} more turn(s)" if est_turns else "close"
+                    print(clr(f"  → Moves to corridor tile (col={col}, row={row})"
+                              f" — heading toward {corr_target}  ({est_str})", D))
+                    print(clr("  No suggestion this turn (not in a room).", R))
+
+            # Skip suggestion if no room reached
+            if not target_room and not (mover.room and not entered_new):
+                player.trail.next_turn()
+                if interactive:
+                    print()
+                    _print_standings(players, envelope)
+                    if not autorun:
+                        hint = (f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  "
+                                f"s{{n}}=scoresheet  m/r=map  a=auto  stats  q=quit  > ")
+                        while True:
+                            raw = input(clr(hint, D)).strip().lower()
+                            if handle_view(raw, players):
+                                continue
+                            if raw == "a":
+                                autorun = True
+                            elif raw == "stats":
+                                if running_results is not None:
+                                    _print_running_stats(running_results)
+                                continue
+                            elif raw == "q":
+                                print(clr("\nSimulation ended.\n", D))
+                                return None, turn_num + 1, False
+                            break
+                    else:
+                        time.sleep(0.15)
                 continue
 
-            # ── Build suggestion ──────────────────────────────────────────────
-            print()
-            conf     = player._confidence()
+            # ── Build suggestion ─────────────────────────────────────────────
             suspect, ps = player._best_in("suspect", SUSPECTS, conf)
             weapon,  pw = player._best_in("weapon",  WEAPONS,  conf)
             room         = target_room
@@ -999,33 +997,40 @@ def run():
             ti   = NAMES.index(ask_target)
             resp = players[ti]
 
-            print(clr(f"  {name}'s beliefs:", B))
-            print(f"    Suspect: {clr(suspect, B)}  {pct_bar(ps, 8)} {ps*100:.0f}%")
-            print(f"    Weapon:  {clr(weapon,  B)}  {pct_bar(pw, 8)} {pw*100:.0f}%")
-            print(f"    Room:    {clr(room,    B)}  {pct_bar(pr, 8)} {pr*100:.0f}%")
-            held = [c for c in [suspect, weapon] if c in player.hand]
-            if held:
-                print(clr(f"    ({name} holds {', '.join(held)} — knows not in envelope)", D))
-            print()
-            print(clr(f"  Suggestion: {suspect} / {weapon} / {room}", B, C))
-            print(clr(f"  Asking:     {ask_target}  ({movers[ask_target].character})", B))
-            print()
+            if interactive:
+                print()
+                print(clr(f"  {name}'s beliefs:", B))
+                print(f"    Suspect: {clr(suspect, B)}  {pct_bar(ps, 8)} {ps*100:.0f}%")
+                print(f"    Weapon:  {clr(weapon,  B)}  {pct_bar(pw, 8)} {pw*100:.0f}%")
+                print(f"    Room:    {clr(room,    B)}  {pct_bar(pr, 8)} {pr*100:.0f}%")
+                held = [c for c in [suspect, weapon] if c in player.hand]
+                if held:
+                    print(clr(f"    ({name} holds {', '.join(held)} — knows not in envelope)", D))
+                print()
+                print(clr(f"  Suggestion: {suspect} / {weapon} / {room}", B, C))
+                print(clr(f"  Asking:     {ask_target}  ({movers[ask_target].character})", B))
+                print()
 
-            # ── Response ──────────────────────────────────────────────────────
+            # ── The targeted person responds ─────────────────────────────────
             can_show = [c for c in [suspect, weapon, room] if c in resp.hand]
 
             if can_show:
                 already_known = [c for c in can_show if player.grid[c][ask_target] == HAS]
                 shown = already_known[0] if already_known else can_show[0]
 
-                print(f"  {clr(ask_target, B)}: shows a card")
-                print(clr(f"  → {name} sees: {clr(shown, G, B)}", G))
+                if interactive:
+                    print(f"  {clr(ask_target, B)}: shows a card")
+                    print(clr(f"  → {name} sees: {clr(shown, G, B)}", G))
 
                 t_before = len(player.trail.all_entries())
                 player._set_with_trail(shown, ask_target, HAS,
                     f"{ask_target} showed it when asked {suspect}/{weapon}/{room}")
                 player._infer()
                 new_for_suggester = new_entries(player, t_before)
+
+                # 3E — record ask for v2 players
+                if hasattr(player, 'record_ask'):
+                    player.record_ask(ask_target, [suspect, weapon, room], True)
 
                 for k in range(n_players):
                     if k == pi or k == ti:
@@ -1038,13 +1043,13 @@ def run():
                     t3_before = len(third.trail.all_entries())
                     third._infer()
                     new_for_third = new_entries(third, t3_before)
-                    if new_for_third:
+                    if interactive and new_for_third:
                         print(clr(f"    {NAMES[k]} deduces from notation:", D))
                         for e in new_for_third[:3]:
                             sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
                             print(clr(f"      {sym} {e['player']:10} {e['card']}  ← {e['reason']}", D))
 
-                if new_for_suggester:
+                if interactive and new_for_suggester:
                     print(clr(f"    {name} deduces:", D))
                     for e in new_for_suggester[:4]:
                         sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
@@ -1054,10 +1059,12 @@ def run():
                     player.ask_counts[ask_target][c] += 1
 
                 showed_by = ask_target
-                print()
+                if interactive:
+                    print()
 
             else:
-                print(f"  {clr(ask_target, B)}: {clr('no — passes', D)}")
+                if interactive:
+                    print(f"  {clr(ask_target, B)}: {clr('no — passes', D)}")
 
                 for k, other in enumerate(players):
                     if k == ti:
@@ -1069,7 +1076,7 @@ def run():
                     other._infer()
                     new_o = new_entries(other, o_before)
                     chain = [e for e in new_o if f"{ask_target} passed" not in e["reason"]]
-                    if chain:
+                    if interactive and chain:
                         print(clr(f"    {NAMES[k]} deduces:", D))
                         for e in chain[:3]:
                             sym = clr("✓ HAS  ", G) if e["result"] == HAS else clr("✗ HASNT", D)
@@ -1078,13 +1085,18 @@ def run():
                 for c in [suspect, weapon, room]:
                     player.ask_counts[ask_target][c] += 1
 
+                # 3E — record ask for v2 players
+                if hasattr(player, 'record_ask'):
+                    player.record_ask(ask_target, [suspect, weapon, room], False)
+
                 showed_by = None
 
                 for card, cat in [(suspect, "suspect"), (weapon, "weapon"), (room, "room")]:
                     if card not in player.hand and player.solution[cat] is None:
                         if all(player.grid[card][n] == HASNT for n in NAMES):
                             player.solution[cat] = card
-                            print(clr(f"  → {name} concludes {card} is in the envelope!", G, B))
+                            if interactive:
+                                print(clr(f"  → {name} concludes {card} is in the envelope!", G, B))
                 player._infer()
 
             player.log.append({
@@ -1094,25 +1106,29 @@ def run():
             })
             player.trail.next_turn()
 
-            # ── Standings ─────────────────────────────────────────────────────
-            print()
-            _print_standings(players, envelope)
+            if interactive:
+                print()
+                _print_standings(players, envelope)
 
-            # ── Controls ──────────────────────────────────────────────────────
-            if not autorun:
-                hint = f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  s{{n}}=scoresheet  m=map  a=auto  q=quit  > "
+            if interactive and not autorun:
+                hint = (f"  Enter=next  1–{n_players}=grid  i{{n}}=inference  "
+                        f"s{{n}}=scoresheet  m/r=map  a=auto  stats  q=quit  > ")
                 while True:
                     raw = input(clr(hint, D)).strip().lower()
                     if handle_view(raw, players):
                         continue
                     if raw == "a":
                         autorun = True
+                    elif raw == "stats":
+                        if running_results is not None:
+                            _print_running_stats(running_results)
+                        continue
                     elif raw == "q":
                         print(clr("\nSimulation ended.\n", D))
-                        return
+                        return None, turn_num + 1, False
                     break
-            else:
-                time.sleep(0.3)
+            elif interactive:
+                time.sleep(0.15)
 
             if winner:
                 break
@@ -1120,11 +1136,147 @@ def run():
         if not winner:
             turn_num += 1
 
-    if not winner:
+    if interactive and not winner:
         print(clr(f"\n  No winner in 80 rounds.", R))
         print(clr(f"  Actual: {envelope['suspect']} / {envelope['weapon']} / {envelope['room']}", C))
+        print()
+        input(clr("  Press Enter to exit...", D))
+
+    return winner, turn_num + 1, correct
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# BATCH MODE
+# ─────────────────────────────────────────────────────────────────────────────
+def _run_batch(n_players: int, models: dict, n_games: int):
+    results       = []
+    flagged_state = None   # rng state before first wrong-accusation game
+    flagged_idx   = None   # 1-based game number
+
     print()
+    print(clr(f"  Running {n_games} games silently...", D))
+    print(clr(f"  (Turn order is shuffled each game to remove positional bias.)", D))
+
+    for game_i in range(n_games):
+        rng_state = random.getstate()          # capture state before this game
+        winner, turns, correct = _run_one_game(
+            n_players, models, interactive=False
+        )
+        results.append((winner, turns, correct))
+
+        # Flag the first game where someone accused incorrectly
+        if not correct and winner is not None and flagged_state is None:
+            flagged_state = rng_state
+            flagged_idx   = game_i + 1
+
+        if (game_i + 1) % max(1, n_games // 10) == 0:
+            done_pct = (game_i + 1) / n_games * 100
+            print(clr(f"  {game_i+1}/{n_games} ({done_pct:.0f}%)...", D), end="\r")
+
+    print()
+    _print_batch_stats(n_players, models, n_games, results)
+
+    if flagged_state is not None:
+        print(clr(f"  ⚠  Game {flagged_idx} ended with a WRONG accusation.", R, B))
+        print(clr("     Replay it interactively to step through every turn.", D))
+        raw = input(clr("  Replay game now? (y/n) → ", B)).strip().lower()
+        if raw in ("y", "yes"):
+            random.setstate(flagged_state)   # rewind RNG to reproduce exact game
+            _run_one_game(n_players, models, interactive=True)
+            return
+
     input(clr("  Press Enter to exit...", D))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SETUP — ask n_players, model per player, batch/interactive
+# ─────────────────────────────────────────────────────────────────────────────
+def prompt_setup() -> tuple:
+    """
+    Returns (n_players, models: dict, n_games: int).
+    4A: model selection per player.
+    4B: batch/interactive selection.
+    """
+    clear()
+    print(clr("╔═══════════════════════════════════════════════════╗", C, B))
+    print(clr("║        CLUE SIMULATOR — AI PLAYERS                ║", C, B))
+    print(clr("╚═══════════════════════════════════════════════════╝", C, B))
+    print()
+
+    while True:
+        raw = input(clr("  How many players? (2–6): ", B)).strip()
+        if raw.isdigit() and 2 <= int(raw) <= 6:
+            n_players = int(raw)
+            break
+        print(clr("  Enter a number between 2 and 6.", R))
+
+    names = ALL_NAMES[:n_players]
+    print()
+
+    # 4A — model selection
+    print(clr("  Model selection per player:", B))
+    print(clr("    1 = v1.0  (CluePlayer — original engine)", D))
+    print(clr("    2 = v2.0  (CluePlayerV2 — hand-weighted, pigeonhole, IG targeting)", D))
+    print()
+    models = {}
+    for name in names:
+        while True:
+            raw = input(clr(f"  {name:<8} — model?  1=v1.0  2=v2.0  [default=1]: ", B)).strip()
+            if not raw or raw == "1":
+                models[name] = "1.0"
+                break
+            elif raw == "2":
+                models[name] = "2.0"
+                break
+            print(clr("  Enter 1 or 2.", R))
+    print()
+
+    # 4B — batch / interactive
+    while True:
+        raw = input(clr(
+            "  How many games to simulate?  [1 = interactive, 2–1000 = batch]: ", B
+        )).strip()
+        if not raw:
+            n_games = 1
+            break
+        try:
+            n_games = int(raw)
+            if 1 <= n_games <= 1000:
+                break
+        except ValueError:
+            pass
+        print(clr("  Enter 1–1000.", R))
+
+    return n_players, models, n_games
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MAIN ENTRY POINT
+# ─────────────────────────────────────────────────────────────────────────────
+def run():
+    global NAMES, movers_ref, active_player_name, active_target_room, _player_models
+
+    n_players, models, n_games = prompt_setup()
+    NAMES = ALL_NAMES[:n_players]
+
+    if n_games == 1:
+        # 4B interactive mode — show deal screen then run
+        characters = random.sample(SUSPECTS, n_players)
+        clear()
+        print(clr("╔═══════════════════════════════════════════════════╗", C, B))
+        print(clr(f"║   CLUE SIMULATOR — {n_players} AI PLAYERS{' '*(28-len(str(n_players)))}║", C, B))
+        print(clr("╚═══════════════════════════════════════════════════╝", C, B))
+        print()
+        _run_one_game(n_players, models, interactive=True)
+    else:
+        # 4B batch mode
+        clear()
+        print(clr("╔═══════════════════════════════════════════════════╗", C, B))
+        print(clr(f"║   CLUE SIMULATOR — BATCH MODE                     ║", C, B))
+        print(clr("╚═══════════════════════════════════════════════════╝", C, B))
+        print()
+        print(clr(f"  Players: {', '.join(f'{n} [{models[n]}]' for n in ALL_NAMES[:n_players])}", D))
+        _run_batch(n_players, models, n_games)
 
 
 if __name__ == "__main__":

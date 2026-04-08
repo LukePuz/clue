@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Clue Player Engine"""
 
+MODEL_VERSION = "1.0"
+
 import os
 from collections import defaultdict
 from clue_board import (
@@ -12,6 +14,9 @@ from cluedo_map import (
     get_room_all_tiles,
     bfs_reachable,
     STARTING_POSITIONS as MAP_STARTING_POSITIONS,
+    ROOMS as _MAP_ROOMS_DATA,
+    is_void,
+    get_room_at,
 )
 
 # Maps clue_player character names to cluedo_map suspect names
@@ -379,9 +384,27 @@ class CluePlayer:
                 return
             print(clr("  [0/Enter] STAY in " + self.current_room, G))
         else:
+            import math as _math
             print(clr(f"  Roll: {roll}  |  In corridor.", B))
             if not reachable:
-                print(clr("  No rooms reachable this roll.", R))
+                # Task 5 / 4E — concrete corridor tile suggestion
+                _conf2  = self._confidence()
+                _unk2   = [r for r in ROOMS
+                           if not any(self.grid[r][p] == HAS for p in self.players)
+                           and r not in self.shown_to_table]
+                _head   = (self.solution.get("room") or
+                           (max(_unk2, key=lambda r: _conf2.get(r, 0)) if _unk2 else None))
+                if _head and self.my_tile:
+                    _best_tile, _rem = self._best_corridor_tile(self.my_tile, roll, _head)
+                    _est = _math.ceil(_rem / 7) if _rem < 9999 else "?"
+                    col, row = _best_tile
+                    print(clr("  No rooms reachable this roll.", R))
+                    print(clr(f"  ★ MOVE TO: tile ({col}, {row})  ← {roll} step(s) toward {_head}", G, B))
+                    print(clr(f"  (Estimated {_est} turn(s) to reach {_head})", D))
+                    input(clr("  Confirm you moved there (Enter): ", D))
+                    self.my_tile = _best_tile
+                else:
+                    print(clr("  No rooms reachable this roll.", R))
                 self._advance_turn()
                 return
 
@@ -874,7 +897,6 @@ class CluePlayer:
             changed |= self._infer_full_hand()
             changed |= self._infer_notation_groups()
             changed |= self._infer_notation_intersection()
-            changed |= self._infer_cross_suggestion()
             changed |= self._infer_solution()
 
     # Lookup: card → category key ("suspect"/"weapon"/"room")
@@ -946,10 +968,12 @@ class CluePlayer:
     def _infer_notation_intersection(self):
         changed = False
         for p in self.players:
+            seen = set()
             all_groups = []
             for card in ALL_CARDS:
                 for group in self.notes[card][p]:
-                    if group not in all_groups:
+                    if group not in seen:
+                        seen.add(group)
                         all_groups.append(group)
             for i in range(len(all_groups)):
                 for j in range(i+1, len(all_groups)):
@@ -972,7 +996,7 @@ class CluePlayer:
         changed = False
         for player, card_counts in self.ask_counts.items():
             for card, count in card_counts.items():
-                if count >= 4 and self.grid[card][player] == UNK:
+                if count >= 2 and self.grid[card][player] == UNK:
                     reason = (f"Cross-suggestion: {player} was asked about {card} "
                               f"{count} times without confirming — almost certainly doesn't hold it")
                     self._set_with_trail(card, player, HASNT, reason)
@@ -1335,6 +1359,60 @@ class CluePlayer:
             tag = clr(" (out)", D) if p in self.eliminated else ""
             print(f"  {clr(i+1, B)}  {p}{tag}")
         return players
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # CORRIDOR PATHFINDING (Task 5 / 4E)
+    # ─────────────────────────────────────────────────────────────────────────
+    def _best_corridor_tile(self, current_tile: tuple, roll: int,
+                            target_room: str) -> tuple:
+        """
+        Return (best_tile, remaining_dist_from_best_tile).
+        Uses bfs_reachable to enumerate tiles reachable in `roll` steps, then
+        picks the corridor tile that minimises remaining distance to target_room.
+        """
+        from collections import deque as _deque
+
+        if target_room not in _MAP_ROOMS_DATA:
+            return current_tile, 999
+
+        doors = {d.tile for d in _MAP_ROOMS_DATA[target_room].doors}
+
+        # All corridor/door tiles reachable within `roll` steps from current_tile
+        r_tiles, _ = bfs_reachable(start_tile=current_tile, steps=roll)
+
+        if not r_tiles:
+            return current_tile, 999
+
+        def _corridor_dist(start: tuple) -> int:
+            """BFS distance from start to nearest door of target_room."""
+            if start in doors:
+                return 0
+            visited = {start}
+            q: _deque = _deque([(start, 0)])
+            while q:
+                tile, d = q.popleft()
+                if tile in doors:
+                    return d
+                col, row = tile
+                for dc, dr in [(0, 1), (0, -1), (1, 0), (-1, 0)]:
+                    nb = (col + dc, row + dr)
+                    if not is_void(nb) and get_room_at(nb) is None and nb not in visited:
+                        visited.add(nb)
+                        q.append((nb, d + 1))
+            return 9999
+
+        # Among all reachable corridor tiles, pick the one closest to target room
+        best_tile = current_tile
+        best_dist = _corridor_dist(current_tile)
+        for tile in r_tiles:
+            if get_room_at(tile) is not None:
+                continue  # skip room tiles
+            d = _corridor_dist(tile)
+            if d < best_dist:
+                best_dist = d
+                best_tile = tile
+
+        return best_tile, best_dist
 
 
 # ─────────────────────────────────────────────────────────────────────────────
